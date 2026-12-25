@@ -1,0 +1,167 @@
+name: Build unsigned iPhone IPAs (phoness Phase 0)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    # Same runner image label as the YMS workflow (ios.yml) in this account:
+    # it is the newest macOS image available here and carries the newest
+    # Xcode. The step below still enumerates every installed Xcode and pins
+    # DEVELOPER_DIR to the highest version, so the build does not silently
+    # fall back to an older default Xcode.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          best_dir=""
+          best_ver=""
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null | head -n 1 | awk '{print $2}') || continue
+            [ -n "$ver" ] || continue
+            echo "found: $app (Xcode $ver)"
+            if [ -z "$best_ver" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -n 1)" = "$ver" ]; then
+              best_dir="$app/Contents/Developer"
+              best_ver="$ver"
+            fi
+          done
+          if [ -z "$best_dir" ]; then
+            echo "::error::No usable Xcode found in /Applications"
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$best_dir" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$best_dir"
+          echo "selected: $best_dir"
+          xcodebuild -version
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      # The launcher (and setup/) pin Rust 1.99.1 plus the iOS targets in
+      # their rust-toolchain.toml files. Install rustup with no default
+      # toolchain and let those pins drive what gets fetched; the Agent
+      # target's pre-build script (scripts/build-launcher.sh) then finds
+      # cargo under $HOME/.cargo/bin on its own.
+      - name: Install Rust (rustup)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Warm up the pinned Rust toolchain (launcher)
+        working-directory: launcher
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # First cargo invocation in this directory makes rustup fetch the
+          # pinned toolchain and the targets named in rust-toolchain.toml.
+          cargo --version
+          rustup target list --installed
+
+      # Replicates the DDI step of scripts/setup.sh: the personalized DMG
+      # named by the manifest, its trustcache and the manifest itself go
+      # into App/Resources/Device/DDI/, which project.yml bundles as a
+      # folder resource. The files are copied in the CI working tree only;
+      # they are never committed.
+      - name: Embed Developer Disk Image (DDI)
+        run: |
+          set -euo pipefail
+          ddi=/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore
+          if [ ! -d "$ddi" ]; then
+            echo "::error::No DDI directory at $ddi — the selected Xcode has not installed the iOS platform files (setup.sh expects Xcode to have been opened once)."
+            ls -la /Library/Developer/DeveloperDiskImages/ || true
+            exit 1
+          fi
+          dmg=$(/usr/bin/python3 -I -c "
+          import plistlib,sys
+          m=plistlib.load(open(sys.argv[1],'rb'))
+          for b in m['BuildIdentities']:
+              p=b['Manifest'].get('PersonalizedDMG',{}).get('Info',{}).get('Path')
+              if p: print(p); break
+          " "$ddi/BuildManifest.plist")
+          if [ -z "$dmg" ]; then
+            echo "::error::Xcode's disk image has no personalized dmg; this Xcode is not supported by setup.sh's DDI step."
+            exit 1
+          fi
+          mkdir -p App/Resources/Device/DDI
+          cp "$ddi/$dmg" App/Resources/Device/DDI/Image.dmg
+          cp "$ddi/Firmware/$dmg.trustcache" App/Resources/Device/DDI/Image.dmg.trustcache
+          cp "$ddi/BuildManifest.plist" App/Resources/Device/DDI/BuildManifest.plist
+          echo "embedded DDI: $dmg"
+          ls -la App/Resources/Device/DDI
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      # Unsigned, free-account layout, mirroring scripts/setup.sh:
+      # FREE_ACCOUNT=1 there passes CODE_SIGN_ENTITLEMENTS= (empty), which
+      # drops the built-in packet-tunnel entitlement the free team cannot
+      # sign (LocalDevVPN is used instead). CODE_SIGNING_ALLOWED=NO is the
+      # unsigned switch the YMS build uses. ENABLE_USER_SCRIPT_SANDBOXING=NO
+      # keeps the launcher's cargo pre-build script able to write to
+      # launcher/target and $HOME/.cargo.
+      - name: Build for testing (unsigned)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          build_status=0
+          xcodebuild -project Agent.xcodeproj -scheme Agent \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS= \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            build-for-testing 2>&1 | tee build/build-raw.log || build_status=$?
+          if [ "$build_status" -ne 0 ]; then
+            echo "## xcodebuild failed — lines containing \`error:\`"
+            grep -B3 -A3 'error:' build/build-raw.log | head -n 300 || true
+            exit "$build_status"
+          fi
+
+      - name: Package unsigned IPAs
+        run: |
+          set -euo pipefail
+          products=build/Build/Products/Debug-iphoneos
+          ls -la "$products"
+          out="$PWD/build/out"
+          mkdir -p "$out"
+          for app in Agent Runner-Runner; do
+            [ -d "$products/$app.app" ] || { echo "::error::$app.app missing in $products"; exit 1; }
+            stage=$(mktemp -d)
+            mkdir -p "$stage/Payload"
+            ditto "$products/$app.app" "$stage/Payload/$app.app"
+            (cd "$stage" && zip -qry "$out/phoness-$app-unsigned.ipa" Payload)
+            rm -rf "$stage"
+          done
+          (cd "$out" && shasum -a 256 phoness-Agent-unsigned.ipa phoness-Runner-Runner-unsigned.ipa | tee SHA256SUMS.txt)
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: build-raw-log
+          path: build/build-raw.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: phoness-unsigned
+          path: |
+            build/out/phoness-Agent-unsigned.ipa
+            build/out/phoness-Runner-Runner-unsigned.ipa
+            build/out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1

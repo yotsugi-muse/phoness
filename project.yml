@@ -9,7 +9,7 @@ settings:
   base:
     # change these two to build under your own team
     DEVELOPMENT_TEAM: 7V8B3J5FZ5
-    AGENT_BUNDLE_ID: com.jxherc.agent
+    AGENT_BUNDLE_ID: com.yotsugi.agent
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
